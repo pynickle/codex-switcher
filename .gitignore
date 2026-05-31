@@ -1,0 +1,6 @@
+/target
+
+/.omx/
+/.agents/
+
+skills-lock.json
