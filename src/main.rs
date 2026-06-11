@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use clap::{Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand};
 use inquire::{Password, PasswordDisplayMode, Select, Text};
 use serde_json::{Map, Value as JsonValue};
 use toml_edit::{DocumentMut, Item, Table, Value, value};
@@ -42,6 +42,10 @@ enum Command {
         /// Switch directly without the interactive picker.
         #[arg(long)]
         provider: Option<String>,
+
+        /// Do not update model_provider in .codex/agents/*.toml.
+        #[arg(long = "no-agent-providers", action = ArgAction::SetTrue)]
+        no_agent_providers: bool,
     },
     /// List configured providers.
     List,
@@ -66,12 +70,23 @@ fn main() -> Result<()> {
         .keys
         .unwrap_or_else(|| codex_home.join("cxs-provider-keys.json"));
     let auth_path = cli.auth.unwrap_or_else(|| codex_home.join("auth.json"));
+    let agents_dir = codex_home.join("agents");
 
     match cli.command {
         Command::Add => add_provider_flow(&config_path, &key_store_path),
-        Command::Use { profile, provider } => {
-            use_provider_flow(&config_path, &key_store_path, &auth_path, profile, provider)
-        }
+        Command::Use {
+            profile,
+            provider,
+            no_agent_providers,
+        } => use_provider_flow(
+            &config_path,
+            &key_store_path,
+            &auth_path,
+            &agents_dir,
+            profile,
+            provider,
+            !no_agent_providers,
+        ),
         Command::List => list_providers(&config_path),
     }
 }
@@ -93,8 +108,10 @@ fn use_provider_flow(
     config_path: &Path,
     key_store_path: &Path,
     auth_path: &Path,
+    agents_dir: &Path,
     profile: Option<String>,
     provider: Option<String>,
+    update_agent_providers: bool,
 ) -> Result<()> {
     let mut config = load_or_new(config_path)?;
 
@@ -115,8 +132,15 @@ fn use_provider_flow(
         )
     })?;
 
+    let agent_provider_updates = if update_agent_providers {
+        load_agent_provider_updates(agents_dir, &provider_id)?
+    } else {
+        Vec::new()
+    };
+
     set_active_provider(&mut config, &provider_id, profile.as_deref())?;
     write_config(config_path, &config)?;
+    write_agent_provider_updates(&agent_provider_updates)?;
     write_active_auth(auth_path, &api_key)?;
     Ok(())
 }
@@ -325,6 +349,64 @@ fn set_active_provider(
     Ok(())
 }
 
+#[derive(Debug)]
+struct AgentProviderUpdate {
+    path: PathBuf,
+    doc: DocumentMut,
+}
+
+fn load_agent_provider_updates(
+    agents_dir: &Path,
+    provider_id: &str,
+) -> Result<Vec<AgentProviderUpdate>> {
+    if !agents_dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut agent_paths = Vec::new();
+    for entry in fs::read_dir(agents_dir)
+        .with_context(|| format!("failed to read agents directory {}", agents_dir.display()))?
+    {
+        let path = entry
+            .with_context(|| format!("failed to read entry in {}", agents_dir.display()))?
+            .path();
+        if path.is_file() && is_toml_file(&path) {
+            agent_paths.push(path);
+        }
+    }
+    agent_paths.sort();
+
+    let mut updates = Vec::new();
+    for path in agent_paths {
+        let contents = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read agent config {}", path.display()))?;
+        let mut doc = contents
+            .parse::<DocumentMut>()
+            .with_context(|| format!("failed to parse TOML in agent config {}", path.display()))?;
+
+        if doc.get("model_provider").and_then(Item::as_value).is_some() {
+            doc["model_provider"] = value(provider_id.to_string());
+            updates.push(AgentProviderUpdate { path, doc });
+        }
+    }
+
+    Ok(updates)
+}
+
+fn write_agent_provider_updates(updates: &[AgentProviderUpdate]) -> Result<()> {
+    for update in updates {
+        fs::write(&update.path, update.doc.to_string())
+            .with_context(|| format!("failed to write agent config {}", update.path.display()))?;
+    }
+    Ok(())
+}
+
+fn is_toml_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("toml"))
+}
+
 fn choose_provider(doc: &DocumentMut) -> Result<String> {
     let providers = provider_ids(doc);
     if providers.is_empty() {
@@ -478,6 +560,138 @@ model_provider = 'alpha'
     }
 
     #[test]
+    fn parses_no_agent_providers_flag() {
+        let cli = Cli::try_parse_from(["cxs", "use", "--provider", "beta", "--no-agent-providers"])
+            .unwrap();
+
+        match cli.command {
+            Command::Use {
+                provider,
+                no_agent_providers,
+                ..
+            } => {
+                assert_eq!(provider.as_deref(), Some("beta"));
+                assert!(no_agent_providers);
+            }
+            _ => panic!("expected use command"),
+        }
+    }
+
+    #[test]
+    fn prepares_agent_provider_updates_only_when_model_provider_exists() {
+        let agents_dir = unique_temp_path("agents-update");
+        let _ = fs::remove_dir_all(&agents_dir);
+        fs::create_dir_all(&agents_dir).unwrap();
+
+        let agent_with_provider = agents_dir.join("coder.toml");
+        let agent_without_provider = agents_dir.join("reviewer.toml");
+        let ignored_file = agents_dir.join("notes.txt");
+        fs::write(
+            &agent_with_provider,
+            "name = 'coder'\nmodel_provider = 'alpha'\nmodel = 'gpt-5'\n",
+        )
+        .unwrap();
+        fs::write(
+            &agent_without_provider,
+            "name = 'reviewer'\nmodel = 'gpt-5'\n",
+        )
+        .unwrap();
+        fs::write(&ignored_file, "model_provider = 'alpha'\n").unwrap();
+
+        let updates = load_agent_provider_updates(&agents_dir, "beta").unwrap();
+        assert_eq!(updates.len(), 1);
+        write_agent_provider_updates(&updates).unwrap();
+
+        let updated_agent = load_or_new(&agent_with_provider).unwrap();
+        assert_eq!(updated_agent["model_provider"].as_str(), Some("beta"));
+
+        let untouched_agent = fs::read_to_string(&agent_without_provider).unwrap();
+        assert!(!untouched_agent.contains("model_provider"));
+        let ignored_contents = fs::read_to_string(&ignored_file).unwrap();
+        assert_eq!(ignored_contents, "model_provider = 'alpha'\n");
+
+        let _ = fs::remove_dir_all(agents_dir);
+    }
+
+    #[test]
+    fn use_flow_updates_agent_providers_by_default() {
+        let root = unique_temp_path("use-flow-default");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("agents")).unwrap();
+        let config_path = root.join("config.toml");
+        let key_store_path = root.join("keys.json");
+        let auth_path = root.join("auth.json");
+        let agent_path = root.join("agents").join("executor.toml");
+
+        fs::write(&config_path, provider_config()).unwrap();
+        fs::write(
+            &agent_path,
+            "name = 'executor'\nmodel_provider = 'alpha'\nmodel = 'gpt-5'\n",
+        )
+        .unwrap();
+        upsert_provider_key(&key_store_path, "beta", "beta-key").unwrap();
+
+        use_provider_flow(
+            &config_path,
+            &key_store_path,
+            &auth_path,
+            &root.join("agents"),
+            None,
+            Some("beta".to_string()),
+            true,
+        )
+        .unwrap();
+
+        let config = load_or_new(&config_path).unwrap();
+        assert_eq!(config["model_provider"].as_str(), Some("beta"));
+        let agent = load_or_new(&agent_path).unwrap();
+        assert_eq!(agent["model_provider"].as_str(), Some("beta"));
+        let auth = load_auth(&auth_path).unwrap();
+        assert_eq!(auth["OPENAI_API_KEY"].as_str(), Some("beta-key"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn use_flow_can_skip_agent_provider_updates() {
+        let root = unique_temp_path("use-flow-skip-agents");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("agents")).unwrap();
+        let config_path = root.join("config.toml");
+        let key_store_path = root.join("keys.json");
+        let auth_path = root.join("auth.json");
+        let agent_path = root.join("agents").join("executor.toml");
+
+        fs::write(&config_path, provider_config()).unwrap();
+        fs::write(
+            &agent_path,
+            "name = 'executor'\nmodel_provider = 'alpha'\nmodel = 'gpt-5'\n",
+        )
+        .unwrap();
+        upsert_provider_key(&key_store_path, "beta", "beta-key").unwrap();
+
+        use_provider_flow(
+            &config_path,
+            &key_store_path,
+            &auth_path,
+            &root.join("agents"),
+            None,
+            Some("beta".to_string()),
+            false,
+        )
+        .unwrap();
+
+        let config = load_or_new(&config_path).unwrap();
+        assert_eq!(config["model_provider"].as_str(), Some("beta"));
+        let agent = load_or_new(&agent_path).unwrap();
+        assert_eq!(agent["model_provider"].as_str(), Some("alpha"));
+        let auth = load_auth(&auth_path).unwrap();
+        assert_eq!(auth["OPENAI_API_KEY"].as_str(), Some("beta-key"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn detects_missing_provider() {
         let doc = DocumentMut::new();
         assert!(!has_provider(&doc, "missing"));
@@ -518,5 +732,21 @@ model_provider = 'alpha'
 
     fn unique_temp_path(file_name: &str) -> PathBuf {
         env::temp_dir().join(format!("cxs-test-{}-{}", std::process::id(), file_name))
+    }
+
+    fn provider_config() -> &'static str {
+        r#"
+model_provider = 'alpha'
+
+[model_providers.alpha]
+name = 'Alpha'
+base_url = 'https://alpha'
+requires_openai_auth = true
+
+[model_providers.beta]
+name = 'Beta'
+base_url = 'https://beta'
+requires_openai_auth = true
+"#
     }
 }

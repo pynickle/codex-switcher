@@ -11,6 +11,7 @@
 - 通过交互选择或直接指定 ID 切换当前 provider
 - 列出已配置的 provider，并标出当前项
 - 切换时可顺便更新某个 profile 的 provider 配置
+- 切换 provider 时同步已有 `.codex/agents/*.toml` 里的 `model_provider` 值
 
 ## 安装
 
@@ -42,12 +43,13 @@ cxs list
 cxs use
 cxs use --provider my-provider
 cxs use --provider my-provider --profile default
+cxs use --provider my-provider --no-agent-providers
 ```
 
 ### 命令说明
 
 - `add`：交互式添加 provider，并保存 API key
-- `use`：切换当前 provider，并把对应 key 写入 `auth.json`
+- `use`：切换当前 provider，默认同步 agent provider 配置，并把对应 key 写入 `auth.json`
 - `list`：输出已配置的 provider，并标记当前项
 
 ### 使用到的路径
@@ -66,6 +68,7 @@ cxs --config <path> --keys <path> --auth <path> <command>
 
 - provider 条目写在 `model_providers` 下。
 - 切换 provider 会更新 `model_provider`，也可以同步更新指定 profile 的 provider 值。
+- 切换 provider 也会更新 `.codex/agents/*.toml` 中已有的 `model_provider` 键；传入 `--no-agent-providers` 可以跳过。
 - key 存储文件是按 provider id 作为键的 JSON map。
 
 ## 开发
