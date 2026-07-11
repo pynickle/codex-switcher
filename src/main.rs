@@ -47,6 +47,16 @@ enum Command {
         #[arg(long = "no-agent-providers", action = ArgAction::SetTrue)]
         no_agent_providers: bool,
     },
+    /// Remove a provider interactively.
+    Remove {
+        /// Remove directly without the interactive picker.
+        #[arg(long)]
+        provider: Option<String>,
+
+        /// Do not update model_provider in .codex/agents/*.toml.
+        #[arg(long = "no-agent-providers", action = ArgAction::SetTrue)]
+        no_agent_providers: bool,
+    },
     /// List configured providers.
     List,
 }
@@ -84,6 +94,17 @@ fn main() -> Result<()> {
             &auth_path,
             &agents_dir,
             profile,
+            provider,
+            !no_agent_providers,
+        ),
+        Command::Remove {
+            provider,
+            no_agent_providers,
+        } => remove_provider_flow(
+            &config_path,
+            &key_store_path,
+            &auth_path,
+            &agents_dir,
             provider,
             !no_agent_providers,
         ),
@@ -142,6 +163,53 @@ fn use_provider_flow(
     write_config(config_path, &config)?;
     write_agent_provider_updates(&agent_provider_updates)?;
     write_active_auth(auth_path, &api_key)?;
+    Ok(())
+}
+
+fn remove_provider_flow(
+    config_path: &Path,
+    key_store_path: &Path,
+    auth_path: &Path,
+    agents_dir: &Path,
+    provider: Option<String>,
+    update_agent_providers: bool,
+) -> Result<()> {
+    let mut config = load_or_new(config_path)?;
+
+    let provider_id = match provider {
+        Some(provider) => provider,
+        None => choose_provider(&config)?,
+    };
+
+    if !has_provider(&config, &provider_id) {
+        return Err(anyhow!("provider '{}' does not exist", provider_id));
+    }
+
+    let was_active = active_provider(&config).as_deref() == Some(provider_id.as_str());
+
+    let agent_provider_updates = if update_agent_providers {
+        load_agent_provider_removals(agents_dir, &provider_id)?
+    } else {
+        Vec::new()
+    };
+
+    remove_provider(&mut config, &provider_id);
+    clear_provider_references(&mut config, &provider_id);
+
+    write_config(config_path, &config)?;
+    write_agent_provider_updates(&agent_provider_updates)?;
+    remove_provider_key(key_store_path, &provider_id)?;
+
+    if was_active {
+        clear_active_auth(auth_path)?;
+        println!(
+            "Removed active provider {} (cleared current provider settings)",
+            provider_id
+        );
+    } else {
+        println!("Removed provider {}", provider_id);
+    }
+
     Ok(())
 }
 
@@ -266,6 +334,43 @@ fn upsert_provider(doc: &mut DocumentMut, provider: &Provider) {
     }
 }
 
+fn remove_provider(doc: &mut DocumentMut, provider_id: &str) {
+    if let Some(providers) = doc.get_mut("model_providers").and_then(Item::as_table_mut) {
+        providers.remove(provider_id);
+        if providers.is_empty() {
+            doc.as_table_mut().remove("model_providers");
+        }
+    }
+}
+
+fn clear_provider_references(doc: &mut DocumentMut, provider_id: &str) {
+    if active_provider(doc).as_deref() == Some(provider_id) {
+        doc.as_table_mut().remove("model_provider");
+    }
+
+    let Some(profiles) = doc.get_mut("profiles").and_then(Item::as_table_mut) else {
+        return;
+    };
+
+    let profile_names: Vec<String> = profiles.iter().map(|(key, _)| key.to_string()).collect();
+    for profile_name in profile_names {
+        let Some(profile_table) = profiles.get_mut(&profile_name).and_then(Item::as_table_mut)
+        else {
+            continue;
+        };
+
+        let references_provider = profile_table
+            .get("model_provider")
+            .and_then(Item::as_value)
+            .and_then(Value::as_str)
+            == Some(provider_id);
+
+        if references_provider {
+            profile_table.remove("model_provider");
+        }
+    }
+}
+
 fn load_provider_keys(path: &Path) -> Result<BTreeMap<String, String>> {
     if !path.exists() {
         return Ok(BTreeMap::new());
@@ -294,6 +399,14 @@ fn upsert_provider_key(path: &Path, provider_id: &str, api_key: &str) -> Result<
     write_provider_keys(path, &keys)
 }
 
+fn remove_provider_key(path: &Path, provider_id: &str) -> Result<()> {
+    let mut keys = load_provider_keys(path)?;
+    if keys.remove(provider_id).is_some() {
+        write_provider_keys(path, &keys)?;
+    }
+    Ok(())
+}
+
 fn provider_key(path: &Path, provider_id: &str) -> Result<Option<String>> {
     Ok(load_provider_keys(path)?.get(provider_id).cloned())
 }
@@ -312,6 +425,27 @@ fn write_active_auth(path: &Path, api_key: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+
+    let contents =
+        serde_json::to_string_pretty(&auth).context("failed to serialize Codex auth file")?;
+    fs::write(path, format!("{}\n", contents))
+        .with_context(|| format!("failed to write Codex auth file {}", path.display()))
+}
+
+fn clear_active_auth(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+
+    let mut auth = load_auth(path)?;
+    auth.remove("OPENAI_API_KEY");
+    if auth
+        .get("auth_mode")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|mode| mode == "apikey")
+    {
+        auth.remove("auth_mode");
     }
 
     let contents =
@@ -386,6 +520,50 @@ fn load_agent_provider_updates(
 
         if doc.get("model_provider").and_then(Item::as_value).is_some() {
             doc["model_provider"] = value(provider_id.to_string());
+            updates.push(AgentProviderUpdate { path, doc });
+        }
+    }
+
+    Ok(updates)
+}
+
+fn load_agent_provider_removals(
+    agents_dir: &Path,
+    provider_id: &str,
+) -> Result<Vec<AgentProviderUpdate>> {
+    if !agents_dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut agent_paths = Vec::new();
+    for entry in fs::read_dir(agents_dir)
+        .with_context(|| format!("failed to read agents directory {}", agents_dir.display()))?
+    {
+        let path = entry
+            .with_context(|| format!("failed to read entry in {}", agents_dir.display()))?
+            .path();
+        if path.is_file() && is_toml_file(&path) {
+            agent_paths.push(path);
+        }
+    }
+    agent_paths.sort();
+
+    let mut updates = Vec::new();
+    for path in agent_paths {
+        let contents = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read agent config {}", path.display()))?;
+        let mut doc = contents
+            .parse::<DocumentMut>()
+            .with_context(|| format!("failed to parse TOML in agent config {}", path.display()))?;
+
+        let references_provider = doc
+            .get("model_provider")
+            .and_then(Item::as_value)
+            .and_then(Value::as_str)
+            == Some(provider_id);
+
+        if references_provider {
+            doc.as_table_mut().remove("model_provider");
             updates.push(AgentProviderUpdate { path, doc });
         }
     }
@@ -728,6 +906,227 @@ model_provider = 'alpha'
         assert_eq!(auth["OPENAI_API_KEY"].as_str(), Some("selected-key"));
 
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn removes_provider_and_clears_references() {
+        let mut doc = r#"
+model_provider = 'alpha'
+
+[model_providers.alpha]
+name = 'Alpha'
+base_url = 'https://alpha'
+requires_openai_auth = true
+
+[model_providers.beta]
+name = 'Beta'
+base_url = 'https://beta'
+requires_openai_auth = true
+
+[profiles.default]
+model_provider = 'alpha'
+
+[profiles.other]
+model_provider = 'beta'
+"#
+        .parse::<DocumentMut>()
+        .unwrap();
+
+        remove_provider(&mut doc, "alpha");
+        clear_provider_references(&mut doc, "alpha");
+
+        assert!(!has_provider(&doc, "alpha"));
+        assert!(has_provider(&doc, "beta"));
+        assert!(doc.get("model_provider").is_none());
+        assert!(
+            doc["profiles"]["default"]
+                .as_table()
+                .unwrap()
+                .get("model_provider")
+                .is_none()
+        );
+        assert_eq!(
+            doc["profiles"]["other"]["model_provider"].as_str(),
+            Some("beta")
+        );
+    }
+
+    #[test]
+    fn remove_flow_deletes_inactive_provider() {
+        let root = unique_temp_path("remove-flow-inactive");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("agents")).unwrap();
+        let config_path = root.join("config.toml");
+        let key_store_path = root.join("keys.json");
+        let auth_path = root.join("auth.json");
+        let agent_path = root.join("agents").join("executor.toml");
+
+        fs::write(&config_path, provider_config()).unwrap();
+        fs::write(
+            &agent_path,
+            "name = 'executor'\nmodel_provider = 'beta'\nmodel = 'gpt-5'\n",
+        )
+        .unwrap();
+        upsert_provider_key(&key_store_path, "alpha", "alpha-key").unwrap();
+        upsert_provider_key(&key_store_path, "beta", "beta-key").unwrap();
+        write_active_auth(&auth_path, "alpha-key").unwrap();
+
+        remove_provider_flow(
+            &config_path,
+            &key_store_path,
+            &auth_path,
+            &root.join("agents"),
+            Some("beta".to_string()),
+            true,
+        )
+        .unwrap();
+
+        let config = load_or_new(&config_path).unwrap();
+        assert!(!has_provider(&config, "beta"));
+        assert!(has_provider(&config, "alpha"));
+        assert_eq!(config["model_provider"].as_str(), Some("alpha"));
+        assert_eq!(provider_key(&key_store_path, "beta").unwrap(), None);
+        assert_eq!(
+            provider_key(&key_store_path, "alpha").unwrap(),
+            Some("alpha-key".to_string())
+        );
+        let agent = load_or_new(&agent_path).unwrap();
+        assert!(agent.get("model_provider").is_none());
+        let auth = load_auth(&auth_path).unwrap();
+        assert_eq!(auth["OPENAI_API_KEY"].as_str(), Some("alpha-key"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remove_flow_clears_active_provider_settings() {
+        let root = unique_temp_path("remove-flow-active");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("agents")).unwrap();
+        let config_path = root.join("config.toml");
+        let key_store_path = root.join("keys.json");
+        let auth_path = root.join("auth.json");
+        let agent_path = root.join("agents").join("executor.toml");
+
+        fs::write(
+            &config_path,
+            r#"
+model_provider = 'alpha'
+
+[model_providers.alpha]
+name = 'Alpha'
+base_url = 'https://alpha'
+requires_openai_auth = true
+
+[model_providers.beta]
+name = 'Beta'
+base_url = 'https://beta'
+requires_openai_auth = true
+
+[profiles.default]
+model_provider = 'alpha'
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &agent_path,
+            "name = 'executor'\nmodel_provider = 'alpha'\nmodel = 'gpt-5'\n",
+        )
+        .unwrap();
+        upsert_provider_key(&key_store_path, "alpha", "alpha-key").unwrap();
+        upsert_provider_key(&key_store_path, "beta", "beta-key").unwrap();
+        write_active_auth(&auth_path, "alpha-key").unwrap();
+
+        remove_provider_flow(
+            &config_path,
+            &key_store_path,
+            &auth_path,
+            &root.join("agents"),
+            Some("alpha".to_string()),
+            true,
+        )
+        .unwrap();
+
+        let config = load_or_new(&config_path).unwrap();
+        assert!(!has_provider(&config, "alpha"));
+        assert!(has_provider(&config, "beta"));
+        assert!(config.get("model_provider").is_none());
+        assert!(
+            config["profiles"]["default"]
+                .as_table()
+                .unwrap()
+                .get("model_provider")
+                .is_none()
+        );
+        assert_eq!(provider_key(&key_store_path, "alpha").unwrap(), None);
+        assert_eq!(
+            provider_key(&key_store_path, "beta").unwrap(),
+            Some("beta-key".to_string())
+        );
+        let agent = load_or_new(&agent_path).unwrap();
+        assert!(agent.get("model_provider").is_none());
+        let auth = load_auth(&auth_path).unwrap();
+        assert!(auth.get("OPENAI_API_KEY").is_none());
+        assert!(auth.get("auth_mode").is_none());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remove_flow_can_skip_agent_provider_updates() {
+        let root = unique_temp_path("remove-flow-skip-agents");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("agents")).unwrap();
+        let config_path = root.join("config.toml");
+        let key_store_path = root.join("keys.json");
+        let auth_path = root.join("auth.json");
+        let agent_path = root.join("agents").join("executor.toml");
+
+        fs::write(&config_path, provider_config()).unwrap();
+        fs::write(
+            &agent_path,
+            "name = 'executor'\nmodel_provider = 'beta'\nmodel = 'gpt-5'\n",
+        )
+        .unwrap();
+        upsert_provider_key(&key_store_path, "beta", "beta-key").unwrap();
+
+        remove_provider_flow(
+            &config_path,
+            &key_store_path,
+            &auth_path,
+            &root.join("agents"),
+            Some("beta".to_string()),
+            false,
+        )
+        .unwrap();
+
+        let agent = load_or_new(&agent_path).unwrap();
+        assert_eq!(agent["model_provider"].as_str(), Some("beta"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parses_remove_command() {
+        let cli = Cli::try_parse_from([
+            "cxs",
+            "remove",
+            "--provider",
+            "beta",
+            "--no-agent-providers",
+        ])
+        .unwrap();
+
+        match cli.command {
+            Command::Remove {
+                provider,
+                no_agent_providers,
+            } => {
+                assert_eq!(provider.as_deref(), Some("beta"));
+                assert!(no_agent_providers);
+            }
+            _ => panic!("expected remove command"),
+        }
     }
 
     fn unique_temp_path(file_name: &str) -> PathBuf {

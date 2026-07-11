@@ -9,6 +9,7 @@ Repository: https://github.com/pynickle/codex-switcher
 
 - Add a provider interactively
 - Switch the active provider interactively or by ID
+- Remove a provider interactively or by ID
 - List configured providers and show the current one
 - Optionally update a named profile when switching providers
 - Sync existing `.codex/agents/*.toml` `model_provider` values when switching providers
@@ -44,12 +45,16 @@ cxs use
 cxs use --provider my-provider
 cxs use --provider my-provider --profile default
 cxs use --provider my-provider --no-agent-providers
+cxs remove
+cxs remove --provider my-provider
+cxs remove --provider my-provider --no-agent-providers
 ```
 
 ### Commands
 
 - `add`: interactively add a provider and save its API key
 - `use`: switch the active provider, sync agent provider settings by default, and write the selected key to `auth.json`
+- `remove`: remove a provider, delete its saved API key, and clear references if it is the current provider
 - `list`: print configured providers and mark the current one
 
 ### Paths Used
@@ -69,6 +74,8 @@ cxs --config <path> --keys <path> --auth <path> <command>
 - Provider entries are stored under `model_providers`.
 - Switching a provider updates `model_provider`, and can also update a profile-specific provider value.
 - Switching a provider also updates existing `model_provider` keys in `.codex/agents/*.toml`; pass `--no-agent-providers` to skip this.
+- Removing a provider deletes it from `model_providers` and removes its API key from the key store.
+- Removing the current provider also clears top-level `model_provider`, matching profile references, agent `model_provider` values that pointed at it, and the active API key in `auth.json`.
 - The key store is a plain JSON map keyed by provider id.
 
 ## Development
